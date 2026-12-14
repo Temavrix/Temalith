@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
+import { randomBytes } from "crypto";
 import { google } from "googleapis";
 import { db } from "./firebase";
 
@@ -10,23 +11,6 @@ const SCOPES = [
 const CREDENTIALS_PATH =
   process.env.GMAIL_CREDENTIALS_PATH ??
   path.join(__dirname, "credentials.json");
-  
-async function saveToken(tokens: object) {
-  await db.collection("gmailTokens").doc("default").set({
-    tokens,
-  });
-}
-
-async function loadToken() {
-  const doc = await db
-    .collection("gmailTokens")
-    .doc("default")
-    .get();
-
-  if (!doc.exists) return null;
-
-  return doc.data()?.tokens ?? null;
-}
 
 interface CredentialsFile {
   installed?: {
@@ -41,7 +25,6 @@ interface CredentialsFile {
   };
 }
 
-
 async function loadCredentials(): Promise<CredentialsFile> {
   const raw = await fs.readFile(CREDENTIALS_PATH, "utf8");
   return JSON.parse(raw);
@@ -49,64 +32,122 @@ async function loadCredentials(): Promise<CredentialsFile> {
 
 export async function getOAuthClient() {
   const credentials = await loadCredentials();
-
   const config = credentials.installed ?? credentials.web;
 
   if (!config) {
-    throw new Error(
-      "Invalid credentials.json. Expected an 'installed' or 'web' section."
-    );
+    throw new Error("Invalid credentials.json.");
   }
 
-  const { client_id, client_secret, redirect_uris } = config;
-
   return new google.auth.OAuth2(
-    client_id,
-    client_secret,
-    redirect_uris[0]
+    config.client_id,
+    config.client_secret,
+    config.redirect_uris[0]
   );
 }
 
-export async function getAuthUrl(): Promise<string> {
+// Create a unique OAuth state associated with a Firebase UID.
+export async function getAuthUrl(uid: string): Promise<string> {
   const oauth2Client = await getOAuthClient();
+
+  const state = randomBytes(32).toString("hex");
+
+  await db.collection("gmailOAuthStates").doc(state).set({
+    uid,
+    createdAt: Date.now(),
+  });
 
   return oauth2Client.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
     scope: SCOPES,
+    state,
   });
 }
 
-export async function handleOAuthCallback(code: string) {
+// Validate OAuth state and retrieve the associated Firebase UID.
+export async function consumeOAuthState(state: string): Promise<string> {
+  const stateRef = db.collection("gmailOAuthStates").doc(state);
+  const stateDoc = await stateRef.get();
+
+  if (!stateDoc.exists) {
+    throw new Error("INVALID_OAUTH_STATE");
+  }
+
+  const data = stateDoc.data()!;
+
+  // Delete the state so it cannot be reused.
+  await stateRef.delete();
+
+  if (Date.now() - data.createdAt > 10 * 60 * 1000) {
+    throw new Error("OAUTH_STATE_EXPIRED");
+  }
+
+  return data.uid;
+}
+
+// Save Gmail tokens for the specific Firebase user.
+async function saveToken(uid: string, tokens: any) {
+  const tokenRef = db
+    .collection("users")
+    .doc(uid)
+    .collection("privateIntegrations")
+    .doc("gmail");
+
+  const existingDoc = await tokenRef.get();
+  const oldTokens = existingDoc.data()?.tokens ?? {};
+
+  await tokenRef.set({
+    tokens: {
+      ...oldTokens,
+      ...tokens,
+      refresh_token: tokens.refresh_token ?? oldTokens.refresh_token,
+    },
+  }, { merge: true });
+}
+
+// Load Gmail tokens for the specific Firebase user.
+async function loadToken(uid: string) {
+  const doc = await db
+    .collection("users")
+    .doc(uid)
+    .collection("privateIntegrations")
+    .doc("gmail")
+    .get();
+
+  if (!doc.exists) return null;
+
+  return doc.data()?.tokens ?? null;
+}
+
+// Exchange Google's authorization code and save tokens.
+export async function handleOAuthCallback(code: string, uid: string) {
   const oauth2Client = await getOAuthClient();
 
   const { tokens } = await oauth2Client.getToken(code);
 
   oauth2Client.setCredentials(tokens);
 
-  await saveToken(tokens);
+  await saveToken(uid, tokens);
 
   return oauth2Client;
 }
 
-async function loadSavedCredentials() {
-  try {
-    const oauth2Client = await getOAuthClient();
+// Load the authenticated user's saved Gmail credentials.
+async function loadSavedCredentials(uid: string) {
+  const oauth2Client = await getOAuthClient();
 
-    const token = await loadToken();
+  const token = await loadToken(uid);
 
-    if (!token) return null;
+  if (!token) return null;
 
-    oauth2Client.setCredentials(token);
+  oauth2Client.setCredentials(token);
 
-    return oauth2Client;
-  } catch {
-    return null;
-  }
+  return oauth2Client;
 }
 
-export async function getGmailService() {
-  const auth = await loadSavedCredentials();
+// Create Gmail API service for the authenticated user.
+export async function getGmailService(uid: string) {
+  const auth = await loadSavedCredentials(uid);
 
   if (!auth) {
     throw new Error("NOT_AUTHENTICATED");

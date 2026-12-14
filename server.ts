@@ -4,15 +4,48 @@ import cors from "cors";
 //import axios from "axios";
 //import { createClient } from "redis";
 import dotenv from "dotenv";
-import { getGmailService } from "./gmail";
-import { getAuthUrl } from "./gmail";
-import { handleOAuthCallback } from "./gmail";
-
+import { convert } from "html-to-text";
+import {
+  getGmailService,
+  getAuthUrl,
+  handleOAuthCallback,
+  consumeOAuthState,
+} from "./gmail";
+import { getAuth } from "firebase-admin/auth";
+import { db } from "./firebase";
 dotenv.config({ path: "config.env" });
 const app = express();
 
 app.use(cors());
 app.use(express.json());
+
+async function verifyFirebaseUser(
+  req: Request,
+  res: Response,
+  next: express.NextFunction
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader?.startsWith("Bearer ")) {
+      res.status(401).json({
+        error: "Authentication required.",
+      });
+      return;
+    }
+
+    const idToken = authHeader.slice("Bearer ".length);
+    const decodedToken = await getAuth().verifyIdToken(idToken);
+
+    (req as Request & { uid: string }).uid = decodedToken.uid;
+
+    next();
+  } catch (err) {
+    res.status(401).json({
+      error: "Invalid authentication token.",
+    });
+  }
+}
 
 
 
@@ -264,30 +297,148 @@ app.use(express.json());
 //});
 
 
-// ===================== NUVIN - GMAIL =====================
-app.get("/api/gmail", async (req, res) => {
-  try {
-    const gmail = await getGmailService();
+// ===================== MailsBox - GMAIL =====================
 
-    const result = await gmail.users.messages.list({userId: "me", maxResults: 20,});
+
+function getEmailBody(payload: any): string {
+  const plainTextParts: string[] = [];
+  const htmlParts: string[] = [];
+
+  function extractParts(part: any) {
+    // Ignore attachments
+    if (part.filename) return;
+
+    if (part.mimeType === "text/plain" && part.body?.data) {
+      const decoded = Buffer.from(
+        part.body.data.replace(/-/g, "+").replace(/_/g, "/"),
+        "base64"
+      ).toString("utf-8");
+
+      plainTextParts.push(decoded);
+    }
+
+    if (part.mimeType === "text/html" && part.body?.data) {
+      const decoded = Buffer.from(
+        part.body.data.replace(/-/g, "+").replace(/_/g, "/"),
+        "base64"
+      ).toString("utf-8");
+
+      htmlParts.push(decoded);
+    }
+
+    if (part.parts) {
+      for (const child of part.parts) {
+        extractParts(child);
+      }
+    }
+  }
+
+  extractParts(payload);
+
+  // Prefer plain text when available
+  if (plainTextParts.length > 0) {
+    return plainTextParts.join("\n").trim();
+  }
+
+  // Convert HTML emails into readable text
+  if (htmlParts.length > 0) {
+    return htmlParts
+      .map(html => convert(html, {
+        wordwrap: false
+      }))
+      .join("\n")
+      .trim();
+  }
+
+  return "";
+}
+
+
+// Fetch emails for the authenticated Firebase user
+app.get("/api/gmail", verifyFirebaseUser, async (req: any, res) => {
+  try {
+    const gmail = await getGmailService(req.uid);
+
+    // 1. Fetch latest 30 emails
+    const result = await gmail.users.messages.list({
+      userId: "me",
+      maxResults: 30,
+    });
 
     const messages = result.data.messages ?? [];
 
+    // 2. Extract email information
     const emails = await Promise.all(
       messages.map(async (m) => {
-        const msg = await gmail.users.messages.get({userId: "me", id: m.id!,});
+        const msg = await gmail.users.messages.get({
+          userId: "me",
+          id: m.id!,
+          format: "full",
+        });
 
         const headers = msg.data.payload?.headers ?? [];
+        const subject = headers.find((h) => h.name?.toLowerCase() === "subject")?.value ?? "";
+        const from = headers.find((h) => h.name?.toLowerCase() === "from")?.value ?? "";
+        const body = getEmailBody(msg.data.payload);
 
-        const subject = headers.find((h) => h.name === "Subject")?.value ?? "";
-
-        const from = headers.find((h) => h.name === "From")?.value ?? "";
-
-        return {id: m.id, from, subject,};
+        return {
+          id: m.id,
+          from,
+          subject,
+          body,
+          snippet: msg.data.snippet ?? "",
+        };
       })
     );
 
-    res.json(emails);
+    // 3. Send emails to Azure Function
+    const azureResponse = await fetch(
+      process.env.AZURE_FUNCTION_URL!,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-functions-key": process.env.AZURE_FUNCTION_KEY!
+        },
+        body: JSON.stringify({
+          emails: emails.map(email => ({
+            id: email.id,
+            subject: email.subject,
+            body: email.body
+          }))
+        })
+      }
+    );
+
+    if (!azureResponse.ok) {
+      throw new Error(
+        `Azure Function returned status ${azureResponse.status}`
+      );
+    }
+
+    // 4. Receive predictions from Azure
+    const classificationData = await azureResponse.json();
+    const predictions = new Map(
+      classificationData.results.map((result: any) => [
+        result.id,
+        result,
+      ])
+    );
+
+    // 5. Combine original emails with predictions
+    const analysedEmails = emails.map(email => {
+      const prediction = predictions.get(email.id) as any;
+
+      return {
+        ...email,
+        priority: prediction?.priority ?? "Unknown",
+        confidence: prediction?.confidence ?? null,
+      };
+    });
+
+    // 6. Return analysed emails to React
+    res.json(analysedEmails);
+
   } catch (err) {
     if (
       err instanceof Error &&
@@ -295,11 +446,11 @@ app.get("/api/gmail", async (req, res) => {
         err.message === "NOT_AUTHENTICATED")
     ) {
       return res.status(401).json({
-        error: "Authentication required.",
+        error: "Gmail account not connected or authentication expired.",
       });
     }
 
-    console.error(err);
+    console.error("Email processing error:", err);
 
     res.status(500).json({
       error: "Failed to fetch emails.",
@@ -308,13 +459,15 @@ app.get("/api/gmail", async (req, res) => {
 });
 
 
-
-app.get("/api/gmail/login", async (req, res) => {
+// Start Gmail OAuth for the authenticated Firebase user
+app.post("/api/gmail/login", verifyFirebaseUser, async (req: any, res) => {
   try {
-    const url = await getAuthUrl();
-    res.redirect(url);
+    const url = await getAuthUrl(req.uid);
+
+    res.json({ url });
   } catch (err) {
     console.error(err);
+
     res.status(500).json({
       error: "Unable to start Gmail authentication.",
     });
@@ -322,29 +475,41 @@ app.get("/api/gmail/login", async (req, res) => {
 });
 
 
-
+// Google OAuth callback
 app.get("/api/gmail/callback", async (req, res) => {
   try {
     const code = req.query.code as string;
+    const state = req.query.state as string;
 
-    if (!code) {
-      return res.status(400).json({
-        error: "Missing authorization code.",
-      });
+    if (!code || !state) {
+      return res.status(400).send("Missing authorization code or state.");
     }
 
-    await handleOAuthCallback(code);
+    // Identify the Firebase user associated with this OAuth request.
+    const uid = await consumeOAuthState(state);
 
-    res.send("Gmail authentication successful. You may close this window.");
+    // Save Gmail tokens under that user's UID.
+    await handleOAuthCallback(code, uid);
+
+    await db.collection("users").doc(uid).set(
+      {
+        gmailConnected: true,
+      },
+      { merge: true }
+    );
+
+    const frontendUrl =
+      process.env.FRONTEND_URL ?? "http://localhost:5173";
+
+    res.redirect(`${frontendUrl}/?gmail=connected`);
   } catch (err) {
     console.error(err);
 
-    res.status(500).json({
-      error: "Authentication failed.",
-    });
+    res.status(400).send(
+      "Gmail authentication failed. Please try again."
+    );
   }
 });
-
 
 
 // ================= SERVER STARTUP =================
