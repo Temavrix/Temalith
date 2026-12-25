@@ -513,8 +513,8 @@ app.get("/api/gmail/callback", async (req, res) => {
 
 
 // ================= SERVER STARTUP =================
-const PORT: number = Number(process.env.PORT || 8080);
+const PORT = Number(process.env.PORT) || 8080;
 
-app.listen(PORT, (): void => {
-  console.log(`Server is currently running on port ${PORT}`);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server listening on 0.0.0.0:${PORT}`);
 });
