@@ -440,18 +440,7 @@ app.get("/api/gmail", verifyFirebaseUser, async (req: any, res) => {
     res.json(analysedEmails);
 
   } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message === "TOKEN_EXPIRED" ||
-        err.message === "NOT_AUTHENTICATED")
-    ) {
-      return res.status(401).json({
-        error: "Gmail account not connected or authentication expired.",
-      });
-    }
-
-    console.error("Email processing error:", err);
-
+    
     res.status(500).json({
       error: "Failed to fetch emails.",
     });
