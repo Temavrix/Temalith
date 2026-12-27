@@ -13,11 +13,6 @@ if (!serviceAccountJson) {
 }
 
 //const serviceAccount = serviceAccountJson as {
-//  project_id: string;
-//  client_email: string;
-//  private_key: string;
-//};
-
 const serviceAccount = JSON.parse(serviceAccountJson) as {
   project_id: string;
   client_email: string;

@@ -391,43 +391,58 @@ app.get("/api/gmail", verifyFirebaseUser, async (req: any, res) => {
       })
     );
 
-    // 3. Send emails to Azure Function
-    const azureResponse = await fetch(
-      process.env.AZURE_FUNCTION_URL!,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-functions-key": process.env.AZURE_FUNCTION_KEY!
-        },
-        body: JSON.stringify({
-          emails: emails.map(email => ({
-            id: email.id,
-            subject: email.subject,
-            body: email.body
-          }))
-        })
-      }
-    );
+    // 3. Send emails to AWS Lambda through API Gateway
+    const classifierUrl = process.env.AWS_CLASSIFIER_URL;
 
-    if (!azureResponse.ok) {
+    if (!classifierUrl) {
+      throw new Error("Missing AWS_CLASSIFIER_URL");
+    }
+
+    // Forward the authenticated Firebase ID token to API Gateway.
+    const authHeader = req.headers.authorization;
+
+    const awsResponse = await fetch(classifierUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": authHeader!
+      },
+      body: JSON.stringify({
+        emails: emails.map(email => ({
+          id: email.id,
+          subject: email.subject,
+          body: email.body
+        }))
+      })
+    });
+
+    if (!awsResponse.ok) {
       throw new Error(
-        `Azure Function returned status ${azureResponse.status}`
+        `AWS Classifier returned status ${awsResponse.status}: ${await awsResponse.text()}`
       );
     }
 
-    // 4. Receive predictions from Azure
-    const classificationData = await azureResponse.json();
+    // 4. Receive predictions from AWS Lambda
+    const classificationData = await awsResponse.json() as {
+      results: Array<{
+        id: string;
+        priority: string;
+        confidence: number;
+      }>;
+    };
+
     const predictions = new Map(
-      classificationData.results.map((result: any) => [
+      classificationData.results.map((result) => [
         result.id,
-        result,
+        result
       ])
     );
 
     // 5. Combine original emails with predictions
     const analysedEmails = emails.map(email => {
-      const prediction = predictions.get(email.id) as any;
+      const prediction = typeof email.id === "string"
+        ? predictions.get(email.id)
+        : undefined;
 
       return {
         ...email,
